@@ -878,6 +878,13 @@ func (a *csAttempt) shouldRetry(err error) (bool, error) {
 		return false, err
 	}
 	if cs.numRetries+1 >= rp.MaxAttempts {
+		if err == io.EOF && a.transportStream != nil {
+			// The attempt's write failed because the server ended the stream:
+			// wrap the status it ended the stream with.
+			if stErr := a.transportStream.Status().Err(); stErr != nil {
+				err = stErr
+			}
+		}
 		return false, fmt.Errorf("max retries exhausted: failed after %d attempts: %w", cs.numRetries+1, err)
 	}
 
@@ -1148,6 +1155,14 @@ func (cs *clientStream) RecvMsg(m any) error {
 	err := cs.withRetry(func(a *csAttempt) error {
 		return a.recvMsg(m, recvInfo)
 	}, cs.commitAttemptLocked)
+	if err == io.EOF && cs.attempt != nil && cs.attempt.transportStream != nil {
+		// A retry whose replayed write failed because the server ended the
+		// stream returns io.EOF. recvMsg returns io.EOF only for a stream that
+		// ended with OK, so a non-OK status is the RPC's.
+		if stErr := cs.attempt.transportStream.Status().Err(); stErr != nil {
+			err = stErr
+		}
+	}
 	if len(cs.binlogs) != 0 && err == nil {
 		sm := &binarylog.ServerMessage{
 			OnClientSide: true,
