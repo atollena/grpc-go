@@ -24,6 +24,7 @@ import (
 	"io"
 	"net"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1065,5 +1066,267 @@ func (s) TestAuthorityOverrideNotReusedAcrossAttempts(t *testing.T) {
 	}
 	if authorities[1] != wantAuthority {
 		t.Errorf("Retry attempt used authority %q, want %q", authorities[1], wantAuthority)
+	}
+}
+
+const serviceConfig = `{
+    "methodConfig": [{
+      "name": [{"service": "grpc.testing.TestService"}],
+      "retryPolicy": {
+        "MaxAttempts": 2,
+        "InitialBackoff": ".01s",
+        "MaxBackoff": ".01s",
+        "BackoffMultiplier": 1.0,
+        "RetryableStatusCodes": [ "UNAVAILABLE" ]
+      }
+    }]}`
+
+// Tests the status of an RPC whose retry, started by RecvMsg, is rejected by
+// the server before it reads the request. Replaying the request's messages on
+// the retry then fails, and the RPC must end with the status the server
+// rejected the retry with.
+func (s) TestRetryReplayFailsOnEndedStream(t *testing.T) {
+	var attempts atomic.Int32
+	ss := &stubserver.StubServer{
+		StreamingInputCallF: func(stream testgrpc.TestService_StreamingInputCallServer) error {
+			if attempts.Add(1) == 1 {
+				// Read the whole request, then fail with a retryable code.
+				for {
+					if _, err := stream.Recv(); err != nil {
+						break
+					}
+				}
+				return status.New(codes.Unavailable, "first attempt fails and is retriable").Err()
+			}
+			return status.New(codes.PermissionDenied, "retry rejected without reading the request").Err()
+		},
+	}
+	// Static 64KiB flow control windows, so that a request of three 64KiB
+	// messages cannot be written in full to a server that does not read it.
+	sh := &retryStatsHandler{}
+	if err := ss.Start([]grpc.ServerOption{grpc.InitialWindowSize(65535), grpc.InitialConnWindowSize(65535)},
+		grpc.WithDefaultServiceConfig(serviceConfig), grpc.WithStatsHandler(sh)); err != nil {
+		t.Fatalf("Error starting endpoint server: %v", err)
+	}
+	defer ss.Stop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+	finishErr := make(chan error, 1)
+	stream, err := ss.Client.StreamingInputCall(ctx, grpc.OnFinish(func(err error) { finishErr <- err }))
+	if err != nil {
+		t.Fatalf("Error while creating stream: %v", err)
+	}
+	largePayload, _ := newPayload(testpb.PayloadType_COMPRESSABLE, 64*1024)
+	for range 3 {
+		if err := stream.Send(&testpb.StreamingInputCallRequest{Payload: largePayload}); err != nil {
+			t.Fatalf("stream.Send() failed: %v", err)
+		}
+	}
+	if _, err := stream.CloseAndRecv(); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("stream.CloseAndRecv() = _, %v; want _, <Code() = %v>", err, codes.PermissionDenied)
+	}
+	select {
+	case err := <-finishErr:
+		if status.Code(err) != codes.PermissionDenied {
+			t.Errorf("OnFinish got %v; want <Code() = %v>", err, codes.PermissionDenied)
+		}
+	case <-ctx.Done():
+		t.Fatal("Timed out waiting for OnFinish to be called")
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Errorf("Server saw %d attempts, want 2", got)
+	}
+
+	var endCodes []codes.Code
+	sh.mu.Lock()
+	for _, st := range sh.s {
+		if end, ok := st.(*stats.End); ok {
+			endCodes = append(endCodes, status.Code(end.Error))
+		}
+	}
+	sh.mu.Unlock()
+	if want := []codes.Code{codes.Unavailable, codes.PermissionDenied}; !slices.Equal(endCodes, want) {
+		t.Errorf("Attempts ended with codes %v, want %v", endCodes, want)
+	}
+}
+
+// Tests the same as TestRetryReplayFailsOnEndedStream, with the retry started
+// by Header instead of RecvMsg.
+func (s) TestRetryFromHeaderReplayFailsOnEndedStream(t *testing.T) {
+	var attempts atomic.Int32
+	ss := &stubserver.StubServer{
+		StreamingInputCallF: func(stream testgrpc.TestService_StreamingInputCallServer) error {
+			if attempts.Add(1) == 1 {
+				// Read the whole request, then fail with a retryable code.
+				for {
+					if _, err := stream.Recv(); err != nil {
+						break
+					}
+				}
+				return status.New(codes.Unavailable, "first attempt fails and is retriable").Err()
+			}
+			return status.New(codes.PermissionDenied, "retry rejected without reading the request").Err()
+		},
+	}
+	// Static 64KiB flow control windows, so that a request of three 64KiB
+	// messages cannot be written in full to a server that does not read it.
+	sh := &retryStatsHandler{}
+	if err := ss.Start([]grpc.ServerOption{grpc.InitialWindowSize(65535), grpc.InitialConnWindowSize(65535)},
+		grpc.WithDefaultServiceConfig(serviceConfig), grpc.WithStatsHandler(sh)); err != nil {
+		t.Fatalf("Error starting endpoint server: %v", err)
+	}
+	defer ss.Stop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+	finishErr := make(chan error, 1)
+	stream, err := ss.Client.StreamingInputCall(ctx, grpc.OnFinish(func(err error) { finishErr <- err }))
+	if err != nil {
+		t.Fatalf("Error while creating stream: %v", err)
+	}
+	largePayload, _ := newPayload(testpb.PayloadType_COMPRESSABLE, 64*1024)
+	for range 3 {
+		if err := stream.Send(&testpb.StreamingInputCallRequest{Payload: largePayload}); err != nil {
+			t.Fatalf("stream.Send() failed: %v", err)
+		}
+	}
+	if err := stream.CloseSend(); err != nil {
+		t.Fatalf("stream.CloseSend() failed: %v", err)
+	}
+	stream.Header()
+	if _, err := stream.CloseAndRecv(); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("stream.CloseAndRecv() = _, %v; want _, <Code() = %v>", err, codes.PermissionDenied)
+	}
+	select {
+	case err := <-finishErr:
+		if status.Code(err) != codes.PermissionDenied {
+			t.Errorf("OnFinish got %v; want <Code() = %v>", err, codes.PermissionDenied)
+		}
+	case <-ctx.Done():
+		t.Fatal("Timed out waiting for OnFinish to be called")
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Errorf("Server saw %d attempts, want 2", got)
+	}
+
+	var endCodes []codes.Code
+	sh.mu.Lock()
+	for _, st := range sh.s {
+		if end, ok := st.(*stats.End); ok {
+			endCodes = append(endCodes, status.Code(end.Error))
+		}
+	}
+	sh.mu.Unlock()
+	if want := []codes.Code{codes.Unavailable, codes.PermissionDenied}; !slices.Equal(endCodes, want) {
+		t.Errorf("Attempts ended with codes %v, want %v", endCodes, want)
+	}
+}
+
+// Tests the error of an RPC whose attempts are all rejected with a retryable
+// code by the server before it reads the request. Writing the request then
+// fails on every attempt, and the RPC must end with the status the server
+// rejected the last attempt with.
+func (s) TestRetryExhaustedOnEndedStream(t *testing.T) {
+	var attempts atomic.Int32
+	ss := &stubserver.StubServer{
+		StreamingInputCallF: func(testgrpc.TestService_StreamingInputCallServer) error {
+			attempts.Add(1)
+			return status.New(codes.Unavailable, "rejected without reading the request").Err()
+		},
+	}
+	// Static 64KiB flow control windows, so that a request of three 64KiB
+	// messages cannot be written in full to a server that does not read it.
+	sh := &retryStatsHandler{}
+	if err := ss.Start([]grpc.ServerOption{grpc.InitialWindowSize(65535), grpc.InitialConnWindowSize(65535)},
+		grpc.WithDefaultServiceConfig(serviceConfig), grpc.WithStatsHandler(sh)); err != nil {
+		t.Fatalf("Error starting endpoint server: %v", err)
+	}
+	defer ss.Stop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+	stream, err := ss.Client.StreamingInputCall(ctx)
+	if err != nil {
+		t.Fatalf("Error while creating stream: %v", err)
+	}
+	largePayload, _ := newPayload(testpb.PayloadType_COMPRESSABLE, 64*1024)
+	for range 3 {
+		if err = stream.Send(&testpb.StreamingInputCallRequest{Payload: largePayload}); err != nil {
+			break
+		}
+	}
+	if err == nil {
+		t.Fatal("stream.Send() succeeded for the whole request when expected to fail")
+	}
+	// Send returns io.EOF if the RPC's status is left for CloseAndRecv.
+	if err == io.EOF {
+		_, err = stream.CloseAndRecv()
+	}
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("RPC error = %v; want <Code() = %v>", err, codes.Unavailable)
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Errorf("Server saw %d attempts, want 2", got)
+	}
+
+	var endCodes []codes.Code
+	sh.mu.Lock()
+	for _, st := range sh.s {
+		if end, ok := st.(*stats.End); ok {
+			endCodes = append(endCodes, status.Code(end.Error))
+		}
+	}
+	sh.mu.Unlock()
+	if want := []codes.Code{codes.Unavailable, codes.Unavailable}; !slices.Equal(endCodes, want) {
+		t.Errorf("Attempts ended with codes %v, want %v", endCodes, want)
+	}
+}
+
+// Tests an RPC whose retry is answered by the server with a response and an OK
+// status before it reads the request. Replaying the request's messages on the
+// retry then fails, and the RPC must still return the server's response.
+func (s) TestRetryReplayFailsOnStreamEndedWithOK(t *testing.T) {
+	var attempts atomic.Int32
+	ss := &stubserver.StubServer{
+		StreamingInputCallF: func(stream testgrpc.TestService_StreamingInputCallServer) error {
+			if attempts.Add(1) == 1 {
+				// Read the whole request, then fail with a retryable code.
+				for {
+					if _, err := stream.Recv(); err != nil {
+						break
+					}
+				}
+				return status.New(codes.Unavailable, "first attempt fails and is retriable").Err()
+			}
+			return stream.SendAndClose(&testpb.StreamingInputCallResponse{AggregatedPayloadSize: 42})
+		},
+	}
+	// Static 64KiB flow control windows, so that a request of three 64KiB
+	// messages cannot be written in full to a server that does not read it.
+	if err := ss.Start([]grpc.ServerOption{grpc.InitialWindowSize(65535), grpc.InitialConnWindowSize(65535)},
+		grpc.WithDefaultServiceConfig(serviceConfig)); err != nil {
+		t.Fatalf("Error starting endpoint server: %v", err)
+	}
+	defer ss.Stop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+	stream, err := ss.Client.StreamingInputCall(ctx)
+	if err != nil {
+		t.Fatalf("Error while creating stream: %v", err)
+	}
+	largePayload, _ := newPayload(testpb.PayloadType_COMPRESSABLE, 64*1024)
+	for range 3 {
+		if err := stream.Send(&testpb.StreamingInputCallRequest{Payload: largePayload}); err != nil {
+			t.Fatalf("stream.Send() failed: %v", err)
+		}
+	}
+	res, err := stream.CloseAndRecv()
+	if err != nil || res.GetAggregatedPayloadSize() != 42 {
+		t.Fatalf("stream.CloseAndRecv() = %v, %v; want <AggregatedPayloadSize: 42>, <nil>", res, err)
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Errorf("Server saw %d attempts, want 2", got)
 	}
 }
